@@ -267,6 +267,10 @@ function mock.init_env(username, profile_id, profile_finds, json_data_dir)
     -- GetFinds – filter profile_finds according to the query
     _G.PGC.GetFinds = function(pid, query)
         local result = {}
+        local limit = query and tonumber(query.limit) or nil
+        if limit and limit <= 0 then
+            return result
+        end
         local filter = (query and query.filter) or {}
 
         local function check_field(filter_val, cache_val)
@@ -347,6 +351,9 @@ function mock.init_env(username, profile_id, profile_finds, json_data_dir)
                 item.attributes_unset_3 = u3
 
                 table.insert(result, item)
+                if limit and #result >= limit then
+                    break
+                end
             end
         end
         return result
