@@ -12,8 +12,11 @@ import sys
 import os
 import json
 import gzip
+import time
 import argparse
 import zipfile
+import urllib.request
+import urllib.error
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -75,6 +78,122 @@ def ensure_cache_id(finds_list):
         else:
             updated.append(item)
     return updated
+
+def _query_open_elevation(coords_batch, timeout=30):
+    """Query Open-Elevation API for a batch of (lat, lon) tuples. Returns list of floats/None."""
+    payload = json.dumps({
+        "locations": [{"latitude": lat, "longitude": lon} for lat, lon in coords_batch]
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.open-elevation.com/api/v1/lookup",
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "PGC-Checker-Tests/1.0",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    results = data.get("results", [])
+    if len(results) != len(coords_batch):
+        raise ValueError(f"Expected {len(coords_batch)} results, got {len(results)}")
+    return [r.get("elevation") for r in results]
+
+
+def _query_opentopodata(coords_batch, dataset="aster30m", timeout=30):
+    """Fallback query using OpenTopoData (max 100 coords/req, 1 req/sec)."""
+    locs = "|".join(f"{lat},{lon}" for lat, lon in coords_batch)
+    url = f"https://api.opentopodata.org/v1/{dataset}?locations={locs}"
+    req = urllib.request.Request(url, headers={"User-Agent": "PGC-Checker-Tests/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    results = data.get("results", [])
+    if len(results) != len(coords_batch):
+        raise ValueError(f"Expected {len(coords_batch)} results, got {len(results)}")
+    return [r.get("elevation") for r in results]
+
+
+def populate_elevations(finds_list, force=False, batch_size=100):
+    """
+    Populates integer elevation (meters) for finds that have valid lat/lon coordinates
+    and missing/zero elevation (or all finds if force=True).
+    Uses OpenTopoData (aster30m, 100 coords/req, 1 req/sec) with fallback to Open-Elevation.
+    """
+    # Collect unique coordinates that need elevation lookup
+    coord_to_indices = {}
+    for idx, item in enumerate(finds_list):
+        if not isinstance(item, dict):
+            continue
+        lat = item.get("latitude")
+        lon = item.get("longitude")
+        if lat is None or lon is None or (lat == 0 and lon == 0):
+            continue
+        elev = item.get("elevation")
+        if not force and elev not in (None, 0, 0.0, "0", ""):
+            continue
+        key = (round(float(lat), 5), round(float(lon), 5))
+        coord_to_indices.setdefault(key, []).append(idx)
+
+    unique_coords = list(coord_to_indices.keys())
+    if not unique_coords:
+        print("[*] No finds require elevation lookup.")
+        return finds_list
+
+    print(f"[*] Querying elevation for {len(unique_coords)} unique coordinates ({sum(len(v) for v in coord_to_indices.values())} finds)...", flush=True)
+
+    resolved = {}
+    total = len(unique_coords)
+    last_req_time = 0.0
+    for start in range(0, total, batch_size):
+        batch = unique_coords[start:start + batch_size]
+        elevations = None
+        last_err = None
+
+        # Primary: OpenTopoData (aster30m, max 100 coords/req, 1 req/sec rate limit)
+        for attempt in range(3):
+            try:
+                elapsed = time.time() - last_req_time
+                if elapsed < 1.05:
+                    time.sleep(1.05 - elapsed)
+                last_req_time = time.time()
+                elevations = _query_opentopodata(batch)
+                break
+            except Exception as e:
+                last_err = e
+                time.sleep(2.0 * (attempt + 1))
+
+        # Fallback: Open-Elevation
+        if elevations is None:
+            print(f"[!] OpenTopoData failed for batch {start}-{start+len(batch)} ({last_err}); falling back to Open-Elevation...", flush=True)
+            for attempt in range(2):
+                try:
+                    elevations = _query_open_elevation(batch)
+                    break
+                except Exception as e:
+                    last_err = e
+                    time.sleep(2.0 * (attempt + 1))
+
+        if elevations is None:
+            print(f"[-] Failed to fetch elevation for batch {start}: {last_err}", file=sys.stderr, flush=True)
+            elevations = [0] * len(batch)
+
+        for coord, val in zip(batch, elevations):
+            resolved[coord] = int(round(val)) if val is not None else 0
+
+        done = min(start + batch_size, total)
+        if done % 1000 == 0 or done == total:
+            print(f"    ... fetched {done} / {total} coordinates", flush=True)
+
+    updated_count = 0
+    for coord, indices in coord_to_indices.items():
+        val = resolved.get(coord, 0)
+        for idx in indices:
+            finds_list[idx]["elevation"] = val
+            updated_count += 1
+
+    print(f"[+] Updated elevation for {updated_count} finds.", flush=True)
+    return finds_list
+
 
 def save_profile(username, finds_list):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -208,7 +327,7 @@ def parse_gpx(source):
     finds.sort(key=lambda x: (x.get('visitdate') or '9999-99-99', x.get('gccode') or ''))
     return finds
 
-def import_from_file(username, filepath):
+def import_from_file(username, filepath, fetch_elevation=True):
     path = Path(filepath)
     if not path.exists():
         print(f"[-] File not found: {filepath}", file=sys.stderr)
@@ -228,6 +347,8 @@ def import_from_file(username, filepath):
         if not all_finds:
             print("[-] No GPX files found in zip archive.", file=sys.stderr)
             sys.exit(1)
+        if fetch_elevation:
+            all_finds = populate_elevations(all_finds)
         save_profile(username, all_finds)
         return
 
@@ -235,6 +356,8 @@ def import_from_file(username, filepath):
     if path.suffix.lower() == '.gpx':
         with open(path, 'rb') as f:
             all_finds = parse_gpx(f)
+        if fetch_elevation:
+            all_finds = populate_elevations(all_finds)
         save_profile(username, all_finds)
         return
 
@@ -262,13 +385,15 @@ def main():
     parser.add_argument("--import-file", help="Path to JSON, GPX, or ZIP file to load")
     parser.add_argument("--all", action="store_true", help="Process/verify all profiles")
     parser.add_argument("--update-existing", action="store_true", help="Re-save existing profile data ensuring fields like cache_id are populated")
+    parser.add_argument("--fetch-elevation", action="store_true", help="Query elevation data for finds with missing/zero elevation when updating existing profiles")
+    parser.add_argument("--skip-elevation", action="store_true", help="Skip elevation API lookup during GPX/ZIP import")
     args = parser.parse_args()
 
     if args.import_file:
         if not args.profile:
             print("[-] Please specify --profile when using --import-file", file=sys.stderr)
             sys.exit(1)
-        import_from_file(args.profile, args.import_file)
+        import_from_file(args.profile, args.import_file, fetch_elevation=not args.skip_elevation)
         return
 
     # Check existing data
@@ -283,13 +408,15 @@ def main():
 
     profiles_to_process = [args.profile] if args.profile else existing_profiles
 
-    if args.update_existing:
+    if args.update_existing or args.fetch_elevation:
         for p in profiles_to_process:
             f = DATA_DIR / f"{p}.json"
             if f.exists():
                 print(f"[*] Updating existing profile '{p}'...")
                 with open(f, "r", encoding="utf-8") as fp:
                     data = json.load(fp)
+                if args.fetch_elevation:
+                    data = populate_elevations(data)
                 save_profile(p, data)
 
     print(f"Profiles directory: {DATA_DIR}")
