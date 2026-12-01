@@ -22,6 +22,7 @@ local json = require("lib.json")
 local pgc_mock = require("lib.pgc_mock")
 
 local TAGS_BASE_DIR = checkers_dir .. "/tags"
+local MAX_TAG_BYTES = 16384
 
 local ALL_PROFILES = {
     { username = "empty",   id = 1000 },
@@ -481,6 +482,9 @@ for tag_idx, tag_id in ipairs(tag_ids) do
         if not tag_content or tag_content:match("^%s*$") then
             -- Empty tag file (permitted by Project-GC as disabled/empty tag)
             -- Skip quietly
+        elseif #tag_content > MAX_TAG_BYTES then
+            print(string.format("  [FAIL] Tag %d: Exceeds maximum size (%d > %d bytes): %s", tag_id, #tag_content, MAX_TAG_BYTES, tag_file_path))
+            failed_checks = failed_checks + 1
         else
             local ok_parse, base_config = pcall(json.decode, tag_content)
             if not ok_parse or type(base_config) ~= "table" then
