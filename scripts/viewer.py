@@ -39,6 +39,44 @@ def get_script_snapshots_dir(script_id):
     return sdir
 
 _diff_cache = {}
+_tag_config_cache = {}  # script_id -> (tag_ids_list, {tag_id: lowercase_json_str})
+
+
+def get_tag_file_path(tag_id):
+    start = (tag_id // 1000) * 1000
+    end = start + 999
+    subdir = f"{start:08d}-{end:08d}"
+    return os.path.join(TAGS_BASE_DIR, subdir, f"{tag_id}.json")
+
+
+def get_tag_configs_for_script(script_id):
+    sid = str(script_id)
+    if sid in _tag_config_cache:
+        return _tag_config_cache[sid]
+
+    tags_list_path = os.path.join(DIR, "data", f"tags_{sid}.json")
+    tag_ids = []
+    if os.path.exists(tags_list_path):
+        try:
+            with open(tags_list_path, "r", encoding="utf-8") as f:
+                tag_ids = json.load(f)
+        except Exception:
+            tag_ids = []
+
+    configs = {}
+    for tid in tag_ids:
+        tpath = get_tag_file_path(tid)
+        if os.path.exists(tpath):
+            try:
+                with open(tpath, "r", encoding="utf-8", errors="replace") as f:
+                    configs[tid] = f.read().lower()
+            except Exception:
+                configs[tid] = ""
+        else:
+            configs[tid] = ""
+
+    _tag_config_cache[sid] = (tag_ids, configs)
+    return tag_ids, configs
 
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
@@ -111,6 +149,24 @@ class SnapshotViewerHandler(http.server.SimpleHTTPRequestHandler):
                 "script_id": script_id,
                 "failed_tags": failed_tags,
                 "failures": failures_summary
+            })
+            return
+
+        # 1b. API: Search tags by ID or tag config JSON content
+        if path == "/api/search":
+            q = (query_params.get("q", [""])[0] or "").strip().lower()
+            tag_ids, configs = get_tag_configs_for_script(script_id)
+            if not q:
+                matches = tag_ids
+            else:
+                matches = [
+                    tid for tid in tag_ids
+                    if q in str(tid) or q in configs.get(tid, "")
+                ]
+            self.send_json_response({
+                "script_id": script_id,
+                "query": q,
+                "matching_tags": matches
             })
             return
 

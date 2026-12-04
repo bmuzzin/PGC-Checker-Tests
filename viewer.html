@@ -717,7 +717,7 @@
       <!-- Tag Search Filter -->
       <div class="form-group">
         <label for="tagSearch">Search Tag</label>
-        <input type="text" id="tagSearch" placeholder="Type tag ID (e.g. 81236)..." autocomplete="off">
+        <input type="text" id="tagSearch" placeholder="Tag ID or config text (e.g. 81236, elevation)..." autocomplete="off">
         <div class="filter-btn-group">
           <button id="filterAllBtn" class="filter-pill active">All Tags</button>
           <button id="filterFailBtn" class="filter-pill fail-filter">Failures <span id="failCountBadge" style="display:none;">(0)</span></button>
@@ -883,11 +883,17 @@
       }
     }
 
+    let searchMatchSet = null; // null = no active search, Set of matching tag IDs otherwise
+    let searchAbortController = null;
+    let searchDebounceTimer = null;
+
     function applyFilter() {
       const q = tagSearch.value.trim().toLowerCase();
       filteredTags = allTags.filter(id => {
         if (filterOnlyFailures && !failedTags.has(id)) return false;
-        return !q || String(id).includes(q);
+        if (!q) return true;
+        if (searchMatchSet !== null) return searchMatchSet.has(id);
+        return String(id).includes(q);
       });
 
       if (sortAsc) {
@@ -899,6 +905,38 @@
       tagCount.textContent = `${filteredTags.length} / ${allTags.length} tags`;
       renderTagList();
       updateNavButtons();
+    }
+
+    async function runSearch() {
+      const q = tagSearch.value.trim();
+      if (searchAbortController) {
+        searchAbortController.abort();
+        searchAbortController = null;
+      }
+
+      if (!q) {
+        searchMatchSet = null;
+        applyFilter();
+        return;
+      }
+
+      searchAbortController = new AbortController();
+      const signal = searchAbortController.signal;
+      tagCount.textContent = "Searching...";
+
+      try {
+        const res = await fetch(`/api/search?script=${encodeURIComponent(scriptId)}&q=${encodeURIComponent(q)}`, { signal });
+        if (!res.ok) throw new Error(`Search failed (${res.status})`);
+        const data = await res.json();
+        if (signal.aborted) return;
+        searchMatchSet = new Set(data.matching_tags || []);
+      } catch (err) {
+        if (signal.aborted) return;
+        console.warn("Falling back to tag ID search:", err);
+        searchMatchSet = null;
+      }
+
+      applyFilter();
     }
 
     function renderTagList() {
@@ -1309,7 +1347,10 @@
     });
 
     tagSearch.addEventListener("input", () => {
-      applyFilter();
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = setTimeout(() => {
+        runSearch();
+      }, 150);
     });
 
     filterAllBtn.addEventListener("click", () => {
