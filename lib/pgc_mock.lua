@@ -370,7 +370,22 @@ function mock.init_env(username, profile_id, profile_finds, json_data_dir)
         return ok and data or {}
     end
 
-    _G.PGC.UTF8SubStr  = function(str, s, l) return string.sub(str, s, l and (s+l-1) or -1) end
+    _G.PGC.UTF8SubStr  = function(str, s, l)
+        if type(str) ~= "string" then return "" end
+        if l ~= nil and l <= 0 then return "" end
+        local chars = {}
+        for ch in string.gmatch(str, "[^\128-\191][\128-\191]*") do
+            table.insert(chars, ch)
+        end
+        local start_idx = s or 1
+        if start_idx < 0 then start_idx = #chars + start_idx + 1 end
+        if start_idx < 1 then start_idx = 1 end
+        local end_idx = l and (start_idx + l - 1) or #chars
+        if end_idx > #chars then end_idx = #chars end
+        if start_idx > end_idx then return "" end
+        return table.concat(chars, "", start_idx, end_idx)
+    end
+    _G.PGC.UTF8StrLen  = function(str) if type(str) ~= "string" then return 0 end local _, count = string.gsub(str, "[^\128-\191]", "") return count end
     _G.PGC.UTF8ToLower = function(str) return string.lower(str) end
     _G.PGC.UTF8ToUpper = function(str) return string.upper(str) end
 
